@@ -1,0 +1,4 @@
+# Windows + NVIDIA GPU 可选依赖（让 faster-whisper 使用 CUDA）
+# 安装后 SubLens 会自动把 DLL 目录加入搜索路径，无需安装 CUDA Toolkit。
+nvidia-cublas-cu12>=12.4
+nvidia-cudnn-cu12>=9.1

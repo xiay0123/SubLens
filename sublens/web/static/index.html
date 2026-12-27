@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SubLens · 字幕工坊</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">SL</div>
+        <div class="brand-text">
+          <h1>SubLens</h1>
+          <span>视频字幕自动翻译</span>
+        </div>
+      </div>
+      <div class="top-actions">
+        <span class="server-pill" id="serverPill"><i></i>本地服务</span>
+        <button class="btn ghost" id="refreshBtn" title="重新扫描当前目录">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8.1 8.1 0 0 0-14.6-4.6L3 9m0 0V4m0 5h5M4 13a8.1 8.1 0 0 0 14.6 4.6L21 15m0 0v5m0-5h-5"/></svg>
+          刷新
+        </button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="sidebar-head">
+          <label class="field-label" for="rootInput">媒体目录</label>
+          <div class="path-input">
+            <input id="rootInput" spellcheck="false" autocomplete="off"
+                   placeholder="\\NAS\media\links\电影">
+            <button class="btn accent" id="scanBtn">扫描</button>
+          </div>
+          <div class="hint" id="scanHint">输入电影根目录，支持 UNC 路径</div>
+        </div>
+
+        <div class="search-box">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="searchInput" placeholder="搜索片名 / 文件夹" autocomplete="off">
+          <span class="count" id="movieCount">0</span>
+        </div>
+
+        <div class="movie-list" id="movieList">
+          <div class="list-placeholder">正在加载媒体目录…</div>
+        </div>
+      </aside>
+
+      <main class="main">
+        <section class="empty" id="emptyState">
+          <div class="empty-mark">▶</div>
+          <h2>选择一部影片开始</h2>
+          <p>从左侧列表选择视频，SubLens 会自动识别内嵌字幕或音轨，并翻译成中文。</p>
+          <div class="empty-steps">
+            <span>1. 扫描媒体目录</span>
+            <span>2. 选择影片</span>
+            <span>3. 开始翻译</span>
+          </div>
+        </section>
+
+        <section class="detail hidden" id="detail">
+          <div class="detail-head">
+            <div class="title-wrap">
+              <div class="eyebrow">当前影片</div>
+              <h2 id="videoTitle">-</h2>
+              <div class="path" id="videoPath">-</div>
+            </div>
+            <div class="head-actions">
+              <button class="btn ghost" id="revealBtn">打开目录</button>
+              <button class="btn ghost" id="playBtn">播放</button>
+            </div>
+          </div>
+
+          <div class="meta-row" id="metaRow"></div>
+          <div class="stream-chips" id="streamChips"></div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>翻译设置</h3>
+              <span class="badge" id="existingBadge"></span>
+            </div>
+            <div class="form-grid">
+              <label class="field">
+                <span>识别模式</span>
+                <select id="modeSelect">
+                  <option value="auto">自动（有字幕优先）</option>
+                  <option value="subs">只翻译内嵌字幕</option>
+                  <option value="asr">Whisper 语音识别</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Whisper 模型</span>
+                <select id="modelSelect">
+                  <option value="large-v3">large-v3（质量最好）</option>
+                  <option value="medium">medium</option>
+                  <option value="small">small（较快）</option>
+                  <option value="tiny">tiny（最快，测试用）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>翻译引擎</span>
+                <select id="providerSelect">
+                  <option value="google">谷歌翻译（在线）</option>
+                  <option value="local">本地模型（OpenAI 兼容）</option>
+                </select>
+              </label>
+              <label class="field local-field hidden">
+                <span>本地模型名</span>
+                <input id="localModelInput" placeholder="LM Studio 显示的模型 ID" spellcheck="false">
+              </label>
+              <label class="field local-field hidden">
+                <span>本地服务地址</span>
+                <input id="localUrlInput" placeholder="http://127.0.0.1:1234/v1" spellcheck="false">
+              </label>
+              <label class="field local-field hidden">
+                <span>本地批量（条/次）</span>
+                <input id="localBatchInput" type="number" min="1" max="30" value="10">
+              </label>
+              <label class="field">
+                <span>目标语言</span>
+                <select id="targetSelect">
+                  <option value="zh-CN">简体中文</option>
+                  <option value="zh-TW">繁体中文</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>翻译并发</span>
+                <input id="workersInput" type="number" min="1" max="8" value="4">
+              </label>
+              <label class="field">
+                <span>字幕轨</span>
+                <select id="subtitleSelect"><option value="">自动选择</option></select>
+              </label>
+              <label class="field">
+                <span>音轨</span>
+                <select id="audioSelect"><option value="">自动选择</option></select>
+              </label>
+              <label class="field wide google-field">
+                <span>代理（可选，谷歌无法直连时填写）</span>
+                <input id="proxyInput" placeholder="http://127.0.0.1:7890" spellcheck="false">
+              </label>
+            </div>
+            <div class="check-row">
+              <label class="check"><input id="bilingualCheck" type="checkbox" checked><span>输出中英双语</span></label>
+              <label class="check"><input id="muxCheck" type="checkbox"><span>封装进新 MKV</span></label>
+              <label class="check"><input id="forceCheck" type="checkbox"><span>覆盖已有结果</span></label>
+            </div>
+            <div class="actions">
+              <button class="btn primary" id="startBtn">开始翻译</button>
+              <button class="btn danger hidden" id="cancelBtn">取消任务</button>
+              <span class="hint" id="startHint"></span>
+            </div>
+          </div>
+
+          <div class="card job hidden" id="jobCard">
+            <div class="job-top">
+              <div class="job-state">
+                <span class="job-status" id="jobStatus">排队中</span>
+                <span class="job-stage" id="jobStage">准备中</span>
+              </div>
+              <div class="job-stats">
+                <span id="jobPercent">0%</span>
+                <span id="jobElapsed"></span>
+              </div>
+            </div>
+            <div class="progress" id="progressWrap"><div id="progressBar"></div></div>
+            <div class="log-head">
+              <span>运行日志</span>
+              <span class="hint">实时输出</span>
+            </div>
+            <pre class="log" id="logBox"></pre>
+            <div class="outputs" id="outputs"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast"></div>
+  <noscript>请启用 JavaScript 后使用 SubLens 网页版。</noscript>
+  <script src="/static/app.js"></script>
+</body>
+</html>
