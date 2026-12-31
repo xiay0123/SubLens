@@ -150,6 +150,31 @@ python -m sublens run "D:\Movies\movie.mkv" --provider baidu --baidu-app-id "你
 
 详细步骤、Qwen4-35B-A3B 在 24GB 显存上的加载参数和效果优化见 [docs/local-qwen.md](docs/local-qwen.md)。
 
+### 按语言自动选用本地模型
+
+网页版“翻译引擎”里还有 **“本地模型 · 自动按语言”**，命令行对应
+`--provider local-auto`。它会在拿到源字幕或 ASR 文本后自动检测语言，再选择模型：
+
+- 英语 → **Qwen3.8-27B**（`Qwen3.8-27B-UD-Q4_K_M.gguf`，15.4GB）
+- 日语及其他语言 → **Hy-MT3-30B-A3B**（`Hy-MT3-30B-A3B-Q4_K_M.gguf`，18.2GB；多语种兜底）
+
+判断顺序是：字幕轨/音轨语言标签 → 文本特征（假名、拉丁字母等）→ 无法判断时回退 Hy-MT3。
+24GB 显存放不下两个大模型，因此每个任务开始前会自动关闭旧模型、启动目标模型并等待就绪；
+首次加载或切换通常多花约 10–25 秒。该功能默认使用 `F:\AI\models\` 下的两个模型文件，
+缺少 Qwen 模型时自动退回 Hy-MT3。
+
+### DeepSeek V4.1 Flash（本机 DSH 网关）
+
+如果本机 DSH / Magpie 正在运行，网页版还可以直接选择 **“DeepSeek V4.1 Flash（本机 DSH 网关）”**，
+命令行对应 `--provider deepseek`。默认地址为 `http://127.0.0.1:3425/v1`，模型为
+`opencode-go/deepseek-v4.1-flash`，可分别通过环境变量 `SUBLENS_DEEPSEEK_URL`、
+`SUBLENS_DEEPSEEK_MODEL` 覆盖。
+
+- SubLens 只是现有网关的普通 HTTP 客户端，**不修改网关配置、不添加模型、不重启网关**
+- 翻译时只在单次请求体里发送 `reasoning_effort: "none"` 关闭思考，不影响其他调用方
+- 不占本机显卡；需要 DSH / Magpie 正在运行，并会使用该网关的额度
+- 网关不可用时该后端会报连接错误，不会尝试启动或修改 Magpie
+
 ## 自动复用已有中文字幕
 
 网页版的单集与批量设置里默认勾选 **“已有中文字幕优先”**（命令行对应 `--reuse-existing-subs`）。开启且未勾选“覆盖已有结果”时，每集按以下顺序处理：
@@ -229,7 +254,7 @@ python -m sublens run "\\NAS\media\links\电影\欧美电影\生化危机：爆�
 | `--device auto\|cuda\|cpu` | 识别设备，默认自动 |
 | `--compute-type` | `auto` / `float16` / `int8` / `int8_float16` |
 | `--workers` | 翻译并发，默认 4；被限流时调小 |
-| `--provider google\|google-cloud\|baidu\|local` | 免费 Web 接口 / 谷歌官方 API / 百度通用文本翻译 / 本地模型 |
+| `--provider google\|google-cloud\|baidu\|local\|local-auto\|deepseek` | 免费 Web 接口 / 谷歌官方 API / 百度通用文本翻译 / 本地模型 / 按语言自动选本地模型 / 本机 DSH 网关 DeepSeek |
 | `--google-api-key` | 官方 API Key，也可用环境变量 `GOOGLE_API_KEY` |
 | `--baidu-app-id` / `--baidu-secret-key` / `--baidu-monthly-limit` | 百度开放平台凭据、每月字符上限（默认 1000000） |
 | `--bilingual` | 额外输出中英双语 SRT |
