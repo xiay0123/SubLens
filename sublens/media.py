@@ -130,7 +130,8 @@ TEXT_SUB_CODECS = {
     "vplayer", "pjs", "mpl2", "eia_608", "ttml",
 }
 BITMAP_SUB_CODECS = {
-    "hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub", "dvb_teletext",
+    "hdmv_pgs_subtitle", "pgssub", "dvd_subtitle", "dvdsub", "dvb_subtitle",
+    "dvbsub", "xsub", "dvb_teletext", "teletext",
 }
 
 
@@ -549,25 +550,36 @@ def mux_subtitle(
     sub_count = len(info.subtitle_streams)
     suffix = out.suffix.lower()
     if suffix in (".mkv", ".mka"):
-        sub_codec = "srt"
+        # MKV 能原生保留 ASS/SSA 样式，避免把外挂特效字幕降级成纯文本。
+        sub_codec = "ass" if Path(subtitle).suffix.lower() in (".ass", ".ssa") else "srt"
     elif suffix in (".mp4", ".m4v", ".mov"):
         sub_codec = "mov_text"
     else:
         raise MediaError("封装字幕仅支持 .mkv / .mp4 输出")
 
+    old_dispositions: list[str] = []
+    for i, existing in enumerate(info.subtitle_streams):
+        # 新加入的中文字幕设为默认；原字幕轨保留 forced 但清掉 default。
+        old_dispositions.extend(
+            [f"-disposition:s:{i}", "forced" if existing.forced else "0"]
+        )
     args = [
         "-i", str(video),
         "-i", str(subtitle),
         "-map", "0:v?",
         "-map", "0:a?",
         "-map", "0:s?",
+        "-map", "0:t?",
         "-map", "1:0",
+        *old_dispositions,
         "-c", "copy",
         "-c:s", "copy",
         f"-c:s:{sub_count}", sub_codec,
         f"-metadata:s:s:{sub_count}", f"language={language}",
         f"-metadata:s:s:{sub_count}", f"title={title}",
         f"-disposition:s:{sub_count}", "default",
+        "-map_metadata", "0",
+        "-map_chapters", "0",
         str(out),
     ]
     _run_ffmpeg(args, duration=info.duration, desc="封装字幕")

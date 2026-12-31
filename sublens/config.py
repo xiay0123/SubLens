@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import json
 from pathlib import Path
 
 APP_NAME = "SubLens"
@@ -30,6 +31,22 @@ TOOLS_DIR = Path(os.environ.get("SUBLENS_TOOLS", HOME / "tools"))
 MODELS_DIR = Path(os.environ.get("SUBLENS_MODELS", HOME / "models"))
 CACHE_DIR = Path(os.environ.get("SUBLENS_CACHE", HOME / "cache"))
 OUTPUT_DIR = PROJECT_ROOT / "output"
+BAIDU_CREDENTIALS_FILE = Path(
+    os.environ.get("SUBLENS_BAIDU_CREDENTIALS") or r"F:\AI\baidu-translate.json"
+)
+
+
+def load_baidu_credentials() -> tuple[str, str]:
+    """读取本机固定百度翻译凭据，返回 (AppID, 密钥)；不存在或无效时返回空串。"""
+    try:
+        data = json.loads(BAIDU_CREDENTIALS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "", ""
+    if not isinstance(data, dict):
+        return "", ""
+    app_id = str(data.get("app_id") or data.get("appid") or "").strip()
+    secret = str(data.get("secret_key") or data.get("secret") or "").strip()
+    return app_id, secret
 
 
 def ensure_dirs() -> None:
