@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -45,6 +46,16 @@ class TestLocalModelParsing(unittest.TestCase):
             translate.LocalModelTranslator._parse_json_array('["只有一条"]', 2)
         )
 
+    def test_accepts_raw_newlines_inside_json_strings(self) -> None:
+        parsed = translate.LocalModelTranslator._parse_json_array(
+            '["我杀些废物，\\n这满世界都是废物。"]', 1
+        )
+        self.assertEqual(parsed, ["我杀些废物，\n这满世界都是废物。"])
+        parsed = translate.LocalModelTranslator._parse_json_array(
+            '["我杀些废物，\n这满世界都是废物。"]', 1
+        )
+        self.assertEqual(parsed, ["我杀些废物，\n这满世界都是废物。"])
+
     def test_numbered_fallback_zero_and_one_based(self) -> None:
         self.assertEqual(
             translate.LocalModelTranslator._parse_numbered(
@@ -63,6 +74,13 @@ class TestLocalModelParsing(unittest.TestCase):
         with self.assertRaises(translate.TranslationError):
             translate.LocalModelTranslator(model="")
 
+    def test_context_separates_translation_cache(self) -> None:
+        plain = translate.LocalModelTranslator(model="m")
+        contextual = translate.LocalModelTranslator(model="m", context="作品：《测试》")
+        self.assertEqual(plain.provider, "local:m")
+        self.assertTrue(contextual.provider.startswith("local:m:ctx-"))
+        self.assertNotEqual(plain.provider, contextual.provider)
+
     def test_factory_returns_local_with_model_scoped_provider(self) -> None:
         t = translate.create_translator(
             provider="local",
@@ -80,6 +98,52 @@ class TestLocalModelParsing(unittest.TestCase):
             )
         )
         self.assertFalse(translate._is_identity("NASA", "NASA"))
+
+
+class TestDeepSeekGatewayTranslator(unittest.TestCase):
+    def test_factory_uses_dsh_gateway_and_disables_reasoning(self) -> None:
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "SUBLENS_DEEPSEEK_URL": "http://127.0.0.1:3425/v1",
+                "SUBLENS_DEEPSEEK_MODEL": "opencode-go/deepseek-v4.1-flash",
+            },
+            clear=False,
+        ):
+            t = translate.create_translator(provider="deepseek", cache_path=None)
+        self.assertIsInstance(t, translate.DeepSeekGatewayTranslator)
+        self.assertEqual(t.base_url, "http://127.0.0.1:3425/v1")
+        self.assertEqual(t.model, "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(t.reasoning_effort, "none")
+        self.assertEqual(t.provider, "deepseek:opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(t.workers, 1)
+
+    def test_chat_once_sends_reasoning_effort_none(self) -> None:
+        class Response:
+            status_code = 200
+            text = ""
+
+            @staticmethod
+            def json():
+                return {"choices": [{"message": {"content": '["你好。"]'}}]}
+
+        class Session:
+            def __init__(self):
+                self.payloads = []
+
+            def post(self, url, json=None, timeout=None):
+                self.payloads.append(json)
+                return Response()
+
+        t = translate.LocalModelTranslator(
+            base_url="http://127.0.0.1:3425/v1",
+            model="opencode-go/deepseek-v4.1-flash",
+            reasoning_effort="none",
+        )
+        session = Session()
+        t._local.session = session
+        self.assertEqual(t._chat_once(["Hello there."]), '["你好。"]')
+        self.assertEqual(session.payloads[0]["reasoning_effort"], "none")
 
 
 if __name__ == "__main__":

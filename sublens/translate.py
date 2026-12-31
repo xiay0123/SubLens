@@ -1,4 +1,4 @@
-"""翻译后端：谷歌 Web 接口、官方 Cloud API、OpenAI 兼容的本地模型。
+"""翻译后端：谷歌 Web 接口、官方 Cloud API、百度翻译、OpenAI 兼容的本地模型。
 
 免费接口无需 Key，支持批量（用 @@ 分隔符）和本地 SQLite 缓存；
 官方接口需要 API Key，一次请求可提交多条文本。
@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import html
+import hashlib
 import json
+import os
 import random
 import re
 import sqlite3
@@ -21,7 +23,11 @@ from typing import Callable, Optional, Sequence
 
 import requests
 
+from . import config
+from .baidu_quota import BaiduQuota, BaiduQuotaLimitError
+
 _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff\uff66-\uff9f]")
 _SEP = "\n@@@\n"
 _SEP_RE = re.compile(r"\s*@@@\s*")
 
@@ -92,14 +98,19 @@ class TranslationCache:
         return int(self.conn.execute("SELECT COUNT(*) FROM translations").fetchone()[0])
 
 
-def _should_translate(text: str, target_lang: str) -> bool:
+def _should_translate(
+    text: str, target_lang: str, source_lang: Optional[str] = None
+) -> bool:
     if not text or not text.strip():
         return False
-    # 目标就是中文且原文全是汉字：无需翻译
-    if target_lang.lower().startswith("zh") and _CJK_RE.search(text) and not re.search(
-        r"[A-Za-z]", text
-    ):
-        return False
+    # 目标是中文时只跳过“已经是中文”的纯汉字行。日文常混用汉字，
+    # 不能因为一段文字只含汉字（没有假名）就当成中文跳过。
+    if target_lang.lower().startswith("zh"):
+        source = (source_lang or "").strip().lower()
+        if source.startswith(("ja", "jp")) or _KANA_RE.search(text):
+            return True
+        if _CJK_RE.search(text) and not re.search(r"[A-Za-z]", text):
+            return False
     return bool(re.search(r"[^\W\d_]", text, re.UNICODE))
 
 
@@ -215,12 +226,13 @@ class GoogleWebTranslator:
         }
         try:
             resp = self._session().post(
-                self.ENDPOINT, data=params, timeout=(6.0, 12.0)
+                self.ENDPOINT, data=params, timeout=(6.0, 12.0), allow_redirects=False
             )
-            if resp.status_code == 429:
-                return  # 可达但被限流，交给正式请求的重试逻辑
+            self._check_google_block(resp)
             resp.raise_for_status()
             self._join_response(resp.json())
+        except TranslationError:
+            raise
         except Exception as exc:  # noqa: BLE001
             hint = (
                 "无法连接谷歌翻译，请检查网络/代理。"
@@ -228,6 +240,19 @@ class GoogleWebTranslator:
                 "或运行命令时加 --proxy http://127.0.0.1:7890。"
             )
             raise TranslationError(f"{hint}（{exc}）") from exc
+
+    @staticmethod
+    def _check_google_block(resp: requests.Response) -> None:
+        """识别 Google 的 Sorry/429 反爬响应，给出准确提示而不是误报断网。"""
+        location = resp.headers.get("Location", "") or ""
+        if resp.status_code == 429 or "/sorry" in location:
+            raise TranslationError(
+                "谷歌免费翻译接口触发了限流或人机验证（HTTP 429 / Sorry 页面）。"
+                "代理开启时也可能是当前出口 IP 被谷歌限制：请切换代理节点、降低并发或稍后重试；"
+                "也可以改用本地模型或 Google Cloud API。"
+            )
+        if 300 <= resp.status_code < 400:
+            raise TranslationError(f"谷歌返回了意外重定向（HTTP {resp.status_code}）")
 
     def _request(self, text: str) -> str:
         params = {
@@ -248,9 +273,9 @@ class GoogleWebTranslator:
                         self.ENDPOINT,
                         data=params,
                         timeout=(min(8.0, self.timeout), self.timeout),
+                        allow_redirects=False,
                     )
-                if resp.status_code == 429:
-                    raise TranslationError("HTTP 429（请求过于频繁）")
+                self._check_google_block(resp)
                 if resp.status_code >= 500:
                     raise TranslationError(f"HTTP {resp.status_code}")
                 resp.raise_for_status()
@@ -359,7 +384,7 @@ class GoogleWebTranslator:
         results = list(lines)
         todo: list[tuple[int, str]] = []
         for i, text in enumerate(lines):
-            if not _should_translate(text, self.target_lang):
+            if not _should_translate(text, self.target_lang, self.source_lang):
                 continue
             cached = (
                 self.cache.get(self.provider, self.source_lang, self.target_lang, text)
@@ -417,7 +442,7 @@ class GoogleWebTranslator:
         return results
 
     def translate_text(self, text: str) -> str:
-        if not _should_translate(text, self.target_lang):
+        if not _should_translate(text, self.target_lang, self.source_lang):
             return text
         cached = (
             self.cache.get(self.provider, self.source_lang, self.target_lang, text)
@@ -452,6 +477,7 @@ class GoogleCloudTranslator:
         workers: int = 2,
         timeout: float = 60.0,
         retries: int = 4,
+        proxy: Optional[str] = None,
     ):
         if not api_key:
             raise TranslationError("使用 google-cloud 需要 --google-api-key")
@@ -462,6 +488,10 @@ class GoogleCloudTranslator:
         self.workers = max(1, workers)
         self.timeout = timeout
         self.retries = max(1, retries)
+        self.proxy = (proxy or "").strip() or None
+        self._session = requests.Session()
+        if self.proxy:
+            self._session.proxies.update({"http": self.proxy, "https": self.proxy})
         self.errors: list[str] = []
         self.failed = 0
         self.cache_hits = 0
@@ -477,7 +507,7 @@ class GoogleCloudTranslator:
         last_error: Optional[Exception] = None
         for attempt in range(self.retries):
             try:
-                resp = requests.post(
+                resp = self._session.post(
                     self.ENDPOINT,
                     params={"key": self.api_key},
                     json=payload,
@@ -506,7 +536,7 @@ class GoogleCloudTranslator:
         results = list(lines)
         todo: list[tuple[int, str]] = []
         for i, text in enumerate(lines):
-            if not _should_translate(text, self.target_lang):
+            if not _should_translate(text, self.target_lang, self.source_lang):
                 continue
             cached = (
                 self.cache.get(self.provider, self.source_lang, self.target_lang, text)
@@ -550,9 +580,276 @@ class GoogleCloudTranslator:
         return results
 
     def translate_text(self, text: str) -> str:
-        if not _should_translate(text, self.target_lang):
+        if not _should_translate(text, self.target_lang, self.source_lang):
             return text
         return self._request_batch([text])[0]
+
+
+class BaiduQuotaExceeded(TranslationError):
+    """百度翻译本月字符额度不足；在发送请求前抛出。"""
+
+
+class _BaiduRetryable(TranslationError):
+    pass
+
+
+def _baidu_language_code(lang: str, default: str) -> str:
+    raw = (lang or "").strip().lower().replace("_", "-")
+    if not raw or raw == "auto":
+        return default
+    if raw.startswith("zh"):
+        return "cht" if any(tag in raw for tag in ("tw", "hk", "hant", "mo")) else "zh"
+    mapping = {
+        "ja": "jp", "jp": "jp", "jpn": "jp", "japanese": "jp",
+        "en": "en", "eng": "en", "english": "en",
+        "ko": "kor", "kor": "kor", "korean": "kor",
+        "fr": "fra", "fra": "fra", "de": "de", "deu": "de",
+        "es": "spa", "spa": "spa", "ru": "ru", "rus": "ru",
+        "pt": "pt", "por": "pt", "it": "it", "ita": "it",
+        "th": "th", "tha": "th", "vi": "vie", "vie": "vie",
+    }
+    return mapping.get(raw, raw)
+
+
+class BaiduTranslator:
+    """百度翻译开放平台通用文本翻译 API。
+
+    使用 AppID + 密钥签名调用；内置持久化月度字符账本，请求发送前
+    原子预占 ``len(q)``。达到上限时抛出 ``BaiduQuotaExceeded``，
+    不会再把请求发给百度。
+    """
+
+    provider = "baidu"
+    ENDPOINT = "https://fanyi-api.baidu.com/api/trans/vip/translate"
+    MAX_QUERY_CHARS = 2000
+    MAX_QUERY_BYTES = 6000
+
+    def __init__(
+        self,
+        app_id: str,
+        secret_key: str,
+        source_lang: str = "auto",
+        target_lang: str = "zh-CN",
+        cache: Optional[TranslationCache] = None,
+        timeout: float = 60.0,
+        retries: int = 4,
+        proxy: Optional[str] = None,
+        monthly_limit: Optional[int] = None,
+        quota_path: Optional[str | Path] = None,
+        min_interval: float = 1.05,
+    ):
+        if not app_id or not secret_key:
+            raise TranslationError("使用 baidu 需要百度翻译 AppID 和密钥")
+        self.app_id = str(app_id).strip()
+        self.secret_key = str(secret_key).strip()
+        self.source_lang = source_lang or "auto"
+        self.target_lang = target_lang or "zh-CN"
+        self.source_code = _baidu_language_code(self.source_lang, "auto")
+        self.target_code = _baidu_language_code(self.target_lang, "zh")
+        self.cache = cache
+        self.timeout = timeout
+        self.retries = max(1, retries)
+        self.proxy = (proxy or "").strip() or None
+        self.monthly_limit = (
+            int(monthly_limit)
+            if monthly_limit is not None
+            else int(os.environ.get("SUBLENS_BAIDU_MONTHLY_LIMIT", "1000000"))
+        )
+        self.quota = BaiduQuota(
+            quota_path or (config.CACHE_DIR / "baidu_quota.sqlite3")
+        )
+        self.min_interval = max(0.0, float(min_interval))
+        self._last_request = 0.0
+        self._pace_lock = threading.Lock()
+        self._session = requests.Session()
+        if self.proxy:
+            self._session.proxies.update({"http": self.proxy, "https": self.proxy})
+        self.errors: list[str] = []
+        self.failed = 0
+        self.cache_hits = 0
+
+    def snapshot(self) -> dict[str, int | str]:
+        return self.quota.snapshot(self.app_id, self.monthly_limit)
+
+    def _reserve(self, q: str) -> None:
+        try:
+            self.quota.reserve(self.app_id, len(q), self.monthly_limit)
+        except BaiduQuotaLimitError as exc:
+            raise BaiduQuotaExceeded(str(exc)) from exc
+
+    def _pace(self) -> None:
+        if self.min_interval <= 0:
+            return
+        with self._pace_lock:
+            wait = self.min_interval - (time.monotonic() - self._last_request)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_request = time.monotonic()
+
+    @staticmethod
+    def _api_error(code: str, message: str) -> TranslationError:
+        if code in ("52001", "52002", "54003", "54005"):
+            return _BaiduRetryable(f"百度翻译临时错误（{code}）：{message}")
+        if code == "54004":
+            return BaiduQuotaExceeded(
+                f"百度翻译账户余额/额度不足（54004：{message}）。请检查开放平台余额，"
+                "本工具不会超出本地设置的上限。"
+            )
+        if code == "52003":
+            return TranslationError(
+                "百度翻译未授权（52003）：请检查 AppID 是否正确、服务是否已开通、"
+                "是否完成所需认证。"
+            )
+        if code == "54001":
+            return TranslationError("百度翻译签名错误（54001）：请检查密钥是否正确。")
+        if code in ("58000", "58003"):
+            return TranslationError(
+                f"百度翻译 IP 校验失败（{code}）：请检查开发者信息里的服务器 IP 白名单。"
+            )
+        if code == "58001":
+            return TranslationError(f"百度翻译不支持该语言方向（58001：{message}）。")
+        if code == "58002":
+            return TranslationError("百度翻译服务当前已关闭（58002）：请到开放平台开启服务。")
+        if code == "20003":
+            return TranslationError(f"百度翻译内容安全风险（20003）：{message}")
+        return TranslationError(f"百度翻译 API 错误（{code}）：{message}")
+
+    def _request_batch(self, texts: Sequence[str]) -> list[str]:
+        if not texts:
+            return []
+        q = "\n".join(texts)
+        if len(q) > self.MAX_QUERY_CHARS or len(q.encode("utf-8")) > self.MAX_QUERY_BYTES:
+            raise TranslationError("百度翻译单次请求超过 2000 字符 / 6000 字节，内部切批失败")
+        last_error: Optional[Exception] = None
+        for attempt in range(self.retries):
+            try:
+                # 每次真实网络尝试都先预占额度；失败也不退回，宁可保守。
+                self._reserve(q)
+                self._pace()
+                salt = f"{random.randrange(10**9, 10**10)}"
+                sign = hashlib.md5(
+                    f"{self.app_id}{q}{salt}{self.secret_key}".encode("utf-8")
+                ).hexdigest()
+                resp = self._session.post(
+                    self.ENDPOINT,
+                    data={
+                        "q": q,
+                        "from": self.source_code,
+                        "to": self.target_code,
+                        "appid": self.app_id,
+                        "salt": salt,
+                        "sign": sign,
+                    },
+                    timeout=self.timeout,
+                )
+                if resp.status_code in (429, 500, 502, 503, 504):
+                    raise _BaiduRetryable(f"HTTP {resp.status_code}")
+                if resp.status_code >= 400:
+                    raise TranslationError(f"百度翻译 HTTP {resp.status_code}")
+                try:
+                    data = resp.json()
+                except ValueError as exc:
+                    raise _BaiduRetryable("百度翻译返回了非 JSON 响应") from exc
+                if data.get("error_code"):
+                    raise self._api_error(
+                        str(data.get("error_code")), str(data.get("error_msg") or "")
+                    )
+                items = data.get("trans_result")
+                if not isinstance(items, list) or len(items) != len(texts):
+                    if len(texts) > 1:
+                        middle = len(texts) // 2
+                        return self._request_batch(texts[:middle]) + self._request_batch(
+                            texts[middle:]
+                        )
+                    raise TranslationError("百度翻译返回的译文条数不匹配")
+                return [_clean(str(item.get("dst") or "")) for item in items]
+            except _BaiduRetryable as exc:
+                last_error = exc
+                if attempt < self.retries - 1:
+                    time.sleep(min(2**attempt, 8) + random.uniform(0, 0.3))
+            except requests.RequestException as exc:
+                last_error = exc
+                if attempt < self.retries - 1:
+                    time.sleep(min(2**attempt, 8) + random.uniform(0, 0.3))
+        raise TranslationError(f"百度翻译请求失败：{last_error}")
+
+    def _chunks(self, todo: Sequence[tuple[int, str]]):
+        batch: list[tuple[int, str]] = []
+        prepared: list[str] = []
+        chars = 0
+        raw_bytes = 0
+        for index, text in todo:
+            clean_text = re.sub(r"\s*\r?\n\s*", " ", text).strip()
+            length = len(clean_text)
+            byte_len = len(clean_text.encode("utf-8"))
+            if length > self.MAX_QUERY_CHARS or byte_len > self.MAX_QUERY_BYTES:
+                raise TranslationError(
+                    f"百度翻译单条文本过长（{length} 字符 / {byte_len} 字节），"
+                    "请先手动拆分该条字幕"
+                )
+            extra_chars = length + (1 if prepared else 0)
+            extra_bytes = byte_len + (1 if prepared else 0)
+            if prepared and (
+                chars + extra_chars > self.MAX_QUERY_CHARS
+                or raw_bytes + extra_bytes > self.MAX_QUERY_BYTES
+            ):
+                yield batch, prepared
+                batch, prepared, chars, raw_bytes = [], [], 0, 0
+                extra_chars, extra_bytes = length, byte_len
+            batch.append((index, text))
+            prepared.append(clean_text)
+            chars += extra_chars
+            raw_bytes += extra_bytes
+        if prepared:
+            yield batch, prepared
+
+    def translate_lines(
+        self, lines: Sequence[str], progress: Optional[ProgressFn] = None
+    ) -> list[str]:
+        results = list(lines)
+        todo: list[tuple[int, str]] = []
+        for index, text in enumerate(lines):
+            if not _should_translate(text, self.target_lang, self.source_lang):
+                continue
+            cached = (
+                self.cache.get(self.provider, self.source_lang, self.target_lang, text)
+                if self.cache
+                else None
+            )
+            if cached and not _is_identity(text, cached):
+                results[index] = cached
+                self.cache_hits += 1
+                if progress:
+                    progress(1)
+            else:
+                todo.append((index, text))
+        for batch, prepared in self._chunks(todo):
+            try:
+                outputs = self._request_batch(prepared)
+            except BaiduQuotaExceeded:
+                raise
+            except TranslationError as exc:
+                self.errors.append(str(exc))
+                raise
+            for (index, source), target in zip(batch, outputs):
+                if not target:
+                    self.failed += 1
+                else:
+                    results[index] = target
+                    if self.cache:
+                        self.cache.put(
+                            self.provider,
+                            self.source_lang,
+                            self.target_lang,
+                            source,
+                            target,
+                        )
+                if progress:
+                    progress(1)
+        return results
+
+    def translate_text(self, text: str) -> str:
+        return self.translate_lines([text])[0]
 
 
 class LocalModelConnectionError(TranslationError):
@@ -573,11 +870,15 @@ class LocalModelTranslator:
 
     provider = "local"
     SYSTEM_PROMPT = (
-        "你是专业的影视字幕翻译。把用户给出的字幕逐条翻译成自然、口语化的中文。\n"
+        "你是专业的影视字幕翻译。输入是连续的影视台词，请结合前后文理解对话，"
+        "把用户给出的字幕逐条翻译成自然、准确、口语化的中文。\n"
         "要求：\n"
         "1. 忠实原意、语气和人物关系，不要漏译、不要合并条目、不要增加解释。\n"
-        "2. 译文简洁，适合字幕阅读，一般每条不超过 22 个汉字。\n"
-        "3. 人名、公司名、缩写保留原文；已经有通用中文译名的专有名词可以使用。\n"
+        "2. 译文要完整，不要为了简短而摘要或删减信息。排版会自动换行，"
+        "通常控制在三行以内即可。\n"
+        "3. 人名、地名和专有名词使用通行的简体中文译名或自然音译，"
+        "不要保留英文或日文假名；只有确实没有通行中文译名的缩写可以保留原文，"
+        "同一部作品内的译名必须前后一致。\n"
         "4. 保留台词开头的对话破折号 \"- \"；不要添加编号或引号。\n"
         "5. 只输出一个 JSON 字符串数组，与输入数组等长；不要输出思考过程、"
         "markdown 代码块或任何额外文字。\n"
@@ -599,6 +900,8 @@ class LocalModelTranslator:
         max_tokens: int = 1600,
         retries: int = 2,
         api_key: Optional[str] = None,
+        context: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
     ):
         self.base_url = (base_url or "http://127.0.0.1:1234/v1").rstrip("/")
         self.model = (model or "").strip()
@@ -619,8 +922,14 @@ class LocalModelTranslator:
         self.max_tokens = max_tokens
         self.retries = max(1, retries)
         self.api_key = (api_key or "").strip() or None
+        self.context = (context or "").strip()
+        self.reasoning_effort = (reasoning_effort or "").strip() or None
         # 缓存按模型区分，避免 Qwen 与其它本地模型的译文混用
         self.provider = f"local:{self.model}"
+        if self.context:
+            # 术语表/作品背景改变后不能继续命中旧译文。
+            context_hash = hashlib.sha1(self.context.encode("utf-8")).hexdigest()[:10]
+            self.provider += f":ctx-{context_hash}"
         self._local = threading.local()
         self.errors: list[str] = []
         self.failed = 0
@@ -688,15 +997,18 @@ class LocalModelTranslator:
             prompt += (
                 "\n上一次输出条数不符或保留了英文原文。"
                 "这次必须逐条翻译成中文并返回等长 JSON 数组；"
-                "只有人名、缩写可以保留英文。"
+                "即使没有通行中文译名，也要音译成人名或术语，不要保留英文原文。"
             )
         return prompt
 
     def _chat_once(self, texts: Sequence[str], strict: bool = False) -> str:
+        system_prompt = self.SYSTEM_PROMPT
+        if self.context:
+            system_prompt += "\n\n" + self.context
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": self.SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": self._user_prompt(texts, strict)},
             ],
             "temperature": self.temperature,
@@ -704,6 +1016,8 @@ class LocalModelTranslator:
             "max_tokens": self._max_tokens_for(texts),
             "stream": False,
         }
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
         last_error: Optional[Exception] = None
         for attempt in range(self.retries):
             try:
@@ -765,7 +1079,9 @@ class LocalModelTranslator:
             candidates.append(obj.group(0))
         for candidate in candidates:
             try:
-                parsed = json.loads(candidate)
+                # llama.cpp / Hy-MT3 有时会在 JSON 字符串里输出真实换行；
+                # 严格模式会误判为坏 JSON，导致整条译文丢弃。
+                parsed = json.loads(candidate, strict=False)
             except Exception:
                 continue
             items: Optional[list] = None
@@ -880,7 +1196,7 @@ class LocalModelTranslator:
         results = list(lines)
         todo: list[tuple[int, str]] = []
         for i, text in enumerate(lines):
-            if not _should_translate(text, self.target_lang):
+            if not _should_translate(text, self.target_lang, self.source_lang):
                 continue
             cached = (
                 self.cache.get(self.provider, self.source_lang, self.target_lang, text)
@@ -922,7 +1238,7 @@ class LocalModelTranslator:
         return results
 
     def translate_text(self, text: str) -> str:
-        if not _should_translate(text, self.target_lang):
+        if not _should_translate(text, self.target_lang, self.source_lang):
             return text
         cached = (
             self.cache.get(self.provider, self.source_lang, self.target_lang, text)
@@ -943,6 +1259,50 @@ class LocalModelTranslator:
         return output
 
 
+class DeepSeekGatewayTranslator(LocalModelTranslator):
+    """通过 DSH 使用的本机 Magpie 网关调用 DeepSeek V4.1 Flash。
+
+    网关默认地址 http://127.0.0.1:3425/v1（可用 SUBLENS_DEEPSEEK_URL 覆盖），
+    模型 id 为 opencode-go/deepseek-v4.1-flash（可用 SUBLENS_DEEPSEEK_MODEL 覆盖）。
+    翻译时关闭思考，避免 reasoning token 占用时间并影响字幕 JSON 输出。
+    """
+
+    DEFAULT_BASE_URL = "http://127.0.0.1:3425/v1"
+    DEFAULT_MODEL = "opencode-go/deepseek-v4.1-flash"
+
+    def __init__(
+        self,
+        source_lang: str = "auto",
+        target_lang: str = "zh-CN",
+        cache: Optional[TranslationCache] = None,
+        timeout: float = 300.0,
+        batch_lines: int = 10,
+        context: Optional[str] = None,
+    ):
+        base_url = (os.environ.get("SUBLENS_DEEPSEEK_URL") or self.DEFAULT_BASE_URL).strip()
+        model = (os.environ.get("SUBLENS_DEEPSEEK_MODEL") or self.DEFAULT_MODEL).strip()
+        api_key = (
+            os.environ.get("SUBLENS_DEEPSEEK_API_KEY")
+            or os.environ.get("MAGPIE_GATEWAY_KEY")
+        )
+        super().__init__(
+            base_url=base_url,
+            model=model,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            cache=cache,
+            timeout=timeout,
+            batch_lines=batch_lines,
+            api_key=api_key,
+            context=context,
+            reasoning_effort="none",
+        )
+        self.provider = f"deepseek:{self.model}"
+        if self.context:
+            context_hash = hashlib.sha1(self.context.encode("utf-8")).hexdigest()[:10]
+            self.provider += f":ctx-{context_hash}"
+
+
 def create_translator(
     provider: str = "google",
     source_lang: str = "auto",
@@ -950,13 +1310,23 @@ def create_translator(
     cache_path: Optional[str | Path] = None,
     workers: int = 4,
     api_key: Optional[str] = None,
+    baidu_app_id: Optional[str] = None,
+    baidu_secret_key: Optional[str] = None,
+    baidu_monthly_limit: int = 1_000_000,
     proxy: Optional[str] = None,
     local_url: Optional[str] = None,
     local_model: Optional[str] = None,
     local_batch: int = 10,
     local_timeout: float = 300.0,
     local_api_key: Optional[str] = None,
-) -> GoogleWebTranslator | GoogleCloudTranslator | LocalModelTranslator:
+    context: Optional[str] = None,
+) -> (
+    GoogleWebTranslator
+    | GoogleCloudTranslator
+    | BaiduTranslator
+    | LocalModelTranslator
+    | DeepSeekGatewayTranslator
+):
     cache = TranslationCache(cache_path) if cache_path else None
     provider = (provider or "google").lower()
     if provider in ("google", "web", "free", "gtx"):
@@ -974,6 +1344,26 @@ def create_translator(
             target_lang=target_lang,
             cache=cache,
             workers=workers,
+            proxy=proxy,
+        )
+    if provider in ("baidu", "baidu-translate", "baidu_translate"):
+        return BaiduTranslator(
+            app_id=baidu_app_id or "",
+            secret_key=baidu_secret_key or "",
+            source_lang=source_lang,
+            target_lang=target_lang,
+            cache=cache,
+            proxy=proxy,
+            monthly_limit=baidu_monthly_limit,
+        )
+    if provider in ("deepseek", "deepseek-gateway", "dsh-deepseek"):
+        return DeepSeekGatewayTranslator(
+            source_lang=source_lang,
+            target_lang=target_lang,
+            cache=cache,
+            timeout=local_timeout,
+            batch_lines=local_batch,
+            context=context,
         )
     if provider in ("local", "llm", "ollama", "lmstudio", "lm-studio", "openai", "vllm"):
         return LocalModelTranslator(
@@ -985,7 +1375,8 @@ def create_translator(
             timeout=local_timeout,
             batch_lines=local_batch,
             api_key=local_api_key,
+            context=context,
         )
     raise TranslationError(
-        f"未知翻译后端: {provider}（可选 google / google-cloud / local）"
+        f"未知翻译后端: {provider}（可选 google / google-cloud / baidu / local / local-auto / deepseek）"
     )
