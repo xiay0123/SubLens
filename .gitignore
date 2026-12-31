@@ -12,3 +12,5 @@ output/
 *.sqlite3
 Thumbs.db
 .DS_Store
+sublens/web/static/model-status.json*
+.dsh-pilot/

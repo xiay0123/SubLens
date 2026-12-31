@@ -10,17 +10,69 @@
   <div class="app">
     <header class="topbar">
       <div class="brand">
-        <div class="brand-mark">SL</div>
+        <div class="brand-mark">S/</div>
         <div class="brand-text">
           <h1>SubLens</h1>
-          <span>视频字幕自动翻译</span>
+          <span>SUBTITLE DESK · 本地字幕工作台</span>
         </div>
       </div>
+      <section class="model-monitor" id="modelMonitor" aria-label="本地模型运行状态">
+        <div class="monitor-strip">
+          <div class="monitor-id">
+            <span class="live-dot offline" id="monitorDot"></span>
+            <div class="monitor-name-wrap">
+              <span class="monitor-label">本地模型</span>
+              <strong id="monitorModelName">连接中…</strong>
+            </div>
+            <span class="monitor-state offline" id="monitorState">—</span>
+          </div>
+          <div class="monitor-metrics">
+            <div class="monitor-metric">
+              <span>生成速度</span>
+              <strong id="monitorGenTps">—</strong><em>tok/s</em>
+            </div>
+            <div class="monitor-metric" title="估算：prompt 处理时间 + 首个生成 token 的时间">
+              <span>首字延迟</span>
+              <strong id="monitorTtft">—</strong><em>ms</em>
+            </div>
+            <div class="monitor-metric">
+              <span>显存</span>
+              <strong id="monitorVram">—</strong><em id="monitorVramTotal">/ —</em>
+            </div>
+          </div>
+          <button class="btn small primary" id="modelPowerBtn" type="button" title="启动本地模型服务（Hy-MT3）">启动模型</button>
+          <button class="btn small ghost" id="monitorToggleBtn" type="button" aria-expanded="false" aria-controls="monitorDetails">详情</button>
+        </div>
+        <div class="monitor-details hidden" id="monitorDetails">
+          <div class="monitor-popover-head">
+            <div><span class="section-kicker">运行状态</span><h2>本地模型详情</h2></div>
+            <span class="hint" id="monitorUpdated">—</span>
+          </div>
+          <div class="monitor-detail-grid">
+            <div><span>上下文 / 槽位</span><strong id="monitorCtxSlot">—</strong></div>
+            <div><span>GPU 利用率（%）</span><strong id="monitorGpuUtil">—</strong></div>
+            <div><span>GPU 温度（°C）</span><strong id="monitorTemp">—</strong></div>
+            <div><span>Prompt 速度</span><strong id="monitorPromptTps">—</strong></div>
+            <div><span>最近生成</span><strong id="monitorLastGen">—</strong></div>
+            <div><span>最近首字延迟</span><strong id="monitorLastTtft">—</strong></div>
+            <div><span>近 20 次平均生成</span><strong id="monitorAvgGen">—</strong></div>
+            <div><span>近 20 次平均首字</span><strong id="monitorAvgTtft">—</strong></div>
+            <div><span>功耗</span><strong id="monitorPower">—</strong></div>
+            <div><span>风扇 / 频率</span><strong id="monitorFanClock">—</strong></div>
+          </div>
+          <div class="monitor-recent-head"><span>最近请求</span><span class="hint">来自服务端 timing 日志</span></div>
+          <div class="monitor-recent" id="monitorRecent"></div>
+        </div>
+      </section>
       <div class="top-actions">
         <span class="server-pill" id="serverPill"><i></i>本地服务</span>
+        <button class="btn ghost" id="activeBatchBtn" title="查看单集和批量任务">
+          <span class="live-dot" id="activeBatchDot"></span>
+          <span id="activeBatchLabel">任务中心</span>
+        </button>
         <button class="btn ghost" id="refreshBtn" title="重新扫描当前目录">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8.1 8.1 0 0 0-14.6-4.6L3 9m0 0V4m0 5h5M4 13a8.1 8.1 0 0 0 14.6 4.6L21 15m0 0v5m0-5h-5"/></svg>
-          刷新
+          刷新列表
         </button>
       </div>
     </header>
@@ -28,19 +80,34 @@
     <div class="workspace">
       <aside class="sidebar">
         <div class="sidebar-head">
+          <div class="sidebar-title-row">
+            <div><span class="section-kicker">第 1 步</span><h2>选择媒体</h2></div>
+            <span class="sidebar-caption">目录 → 影片</span>
+          </div>
           <label class="field-label" for="rootInput">媒体目录</label>
           <div class="path-input">
             <input id="rootInput" spellcheck="false" autocomplete="off"
                    placeholder="\\NAS\media\links\电影">
-            <button class="btn accent" id="scanBtn">扫描</button>
+            <button class="btn ghost browse-btn" id="browseDirsBtn" type="button" title="以目录树方式选择媒体目录">选择目录</button>
+            <button class="btn accent" id="scanBtn">扫描媒体</button>
           </div>
-          <div class="hint" id="scanHint">输入电影根目录，支持 UNC 路径</div>
+          <div class="hint" id="scanHint">支持本地磁盘与 NAS 路径</div>
         </div>
 
         <div class="search-box">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-          <input id="searchInput" placeholder="搜索片名 / 文件夹" autocomplete="off">
+          <input id="searchInput" placeholder="搜索当前目录" aria-label="搜索当前目录中的影片" autocomplete="off">
           <span class="count" id="movieCount">0</span>
+        </div>
+
+        <div class="batch-bar" id="batchBar">
+          <label class="batch-all" for="selectAllCheck">
+            <input type="checkbox" id="selectAllCheck">
+            <span>全选当前</span>
+          </label>
+          <span class="batch-selected" id="selectedCount">已选 0 集</span>
+          <button class="link-btn hidden" id="clearSelectionBtn" type="button">清空</button>
+          <button class="btn small accent" id="batchOpenBtn" type="button" disabled>批量翻译</button>
         </div>
 
         <div class="movie-list" id="movieList">
@@ -50,35 +117,56 @@
 
       <main class="main">
         <section class="empty" id="emptyState">
-          <div class="empty-mark">▶</div>
-          <h2>选择一部影片开始</h2>
-          <p>从左侧列表选择视频，SubLens 会自动识别内嵌字幕或音轨，并翻译成中文。</p>
-          <div class="empty-steps">
-            <span>1. 扫描媒体目录</span>
-            <span>2. 选择影片</span>
-            <span>3. 开始翻译</span>
+          <div class="empty-mark" aria-hidden="true">
+            <svg viewBox="0 0 48 48"><rect x="7" y="10" width="34" height="28" rx="6"/><path d="M14 29h20M14 34h13M19 5l5 5 5-5"/></svg>
           </div>
+          <span class="section-kicker">第 2 步</span>
+          <h2>选择影片，开始制作中文字幕</h2>
+          <p>从左侧列表选择一部影片。默认设置即可开始，需要时再调整高级选项。</p>
+          <div class="empty-steps">
+            <div><span>01</span><strong>扫描目录</strong><small>本地磁盘或 NAS</small></div>
+            <div><span>02</span><strong>选择影片</strong><small>自动识别字幕与音轨</small></div>
+            <div><span>03</span><strong>开始翻译</strong><small>字幕、双语或 MKV</small></div>
+          </div>
+          <div class="empty-note"><span class="live-dot done"></span>文件在本机处理，无需上传</div>
         </section>
 
         <section class="detail hidden" id="detail">
           <div class="detail-head">
             <div class="title-wrap">
-              <div class="eyebrow">当前影片</div>
+              <div class="eyebrow">第 2 步 · 设置翻译</div>
               <h2 id="videoTitle">-</h2>
               <div class="path" id="videoPath">-</div>
             </div>
             <div class="head-actions">
-              <button class="btn ghost" id="revealBtn">打开目录</button>
-              <button class="btn ghost" id="playBtn">播放</button>
+              <button class="btn ghost" id="revealBtn">打开所在目录</button>
+              <button class="btn ghost" id="playBtn">播放原视频</button>
             </div>
           </div>
 
           <div class="meta-row" id="metaRow"></div>
           <div class="stream-chips" id="streamChips"></div>
 
+          <div class="card job hidden" id="jobCard">
+            <div class="job-top">
+              <div class="job-state">
+                <span class="job-status" id="jobStatus">排队中</span>
+                <span class="job-stage" id="jobStage">准备中</span>
+              </div>
+              <div class="job-stats">
+                <span id="jobPercent">0%</span>
+                <span id="jobElapsed"></span>
+              </div>
+            </div>
+            <div class="progress" id="progressWrap"><div id="progressBar"></div></div>
+            <div class="log-head"><span>运行日志</span><span class="hint">实时输出</span></div>
+            <pre class="log" id="logBox"></pre>
+            <div class="outputs" id="outputs"></div>
+          </div>
+
           <div class="card">
             <div class="card-head">
-              <h3>翻译设置</h3>
+              <div><h3>翻译设置</h3><p class="card-description">一般保持默认即可</p></div>
               <span class="badge" id="existingBadge"></span>
             </div>
             <div class="form-grid">
@@ -102,9 +190,29 @@
               <label class="field">
                 <span>翻译引擎</span>
                 <select id="providerSelect">
-                  <option value="google">谷歌翻译（在线）</option>
+                  <option value="google">谷歌翻译（免费 Web）</option>
+                  <option value="google-cloud">谷歌翻译（官方 Cloud API）</option>
+                  <option value="baidu">百度翻译（通用文本翻译 API）</option>
                   <option value="local">本地模型（OpenAI 兼容）</option>
+                  <option value="local-auto">本地模型 · 自动按语言（英→Qwen / 日→Hy-MT3）</option>
+                  <option value="deepseek">DeepSeek V4.1 Flash（本机 DSH 网关）</option>
                 </select>
+              </label>
+              <label class="field google-cloud-field hidden">
+                <span>Google Cloud API Key</span>
+                <input id="googleApiKeyInput" type="password" placeholder="Cloud Translation API Key" spellcheck="false" autocomplete="off">
+              </label>
+              <label class="field baidu-field hidden">
+                <span>百度翻译 AppID</span>
+                <input id="baiduAppIdInput" placeholder="百度翻译开放平台 AppID" spellcheck="false" autocomplete="off">
+              </label>
+              <label class="field baidu-field hidden">
+                <span>百度翻译密钥</span>
+                <input id="baiduSecretKeyInput" type="password" placeholder="开放平台密钥" spellcheck="false" autocomplete="off">
+              </label>
+              <label class="field baidu-field hidden">
+                <span>百度每月字符上限</span>
+                <input id="baiduMonthlyLimitInput" type="number" min="1" max="1000000" step="1000" value="1000000" title="按源语言字符数统计（含标点/空格/换行）。请求发出前本地预占，达到上限停止，不超出。">
               </label>
               <label class="field local-field hidden">
                 <span>本地模型名</span>
@@ -129,23 +237,34 @@
                 <span>翻译并发</span>
                 <input id="workersInput" type="number" min="1" max="8" value="4">
               </label>
-              <label class="field">
-                <span>字幕轨</span>
-                <select id="subtitleSelect"><option value="">自动选择</option></select>
-              </label>
-              <label class="field">
-                <span>音轨</span>
-                <select id="audioSelect"><option value="">自动选择</option></select>
-              </label>
-              <label class="field wide google-field">
-                <span>代理（可选，谷歌无法直连时填写）</span>
-                <input id="proxyInput" placeholder="http://127.0.0.1:7890" spellcheck="false">
-              </label>
             </div>
-            <div class="check-row">
+            <details class="advanced-options">
+              <summary><span>高级选项</span><small>字幕轨、音轨与代理</small></summary>
+              <div class="form-grid">
+                <label class="field">
+                  <span>字幕轨</span>
+                  <select id="subtitleSelect"><option value="">自动选择</option></select>
+                </label>
+                <label class="field">
+                  <span>音轨</span>
+                  <select id="audioSelect"><option value="">自动选择</option></select>
+                </label>
+                <label class="field wide google-field">
+                  <span>代理（可选，谷歌无法直连时填写）</span>
+                  <input id="proxyInput" placeholder="http://127.0.0.1:7890" spellcheck="false">
+                </label>
+              </div>
+            </details>
+            <div class="output-options">
+              <span class="output-label">输出选项</span>
+              <div class="check-row">
               <label class="check"><input id="bilingualCheck" type="checkbox" checked><span>输出中英双语</span></label>
+              <label class="check" title="有内嵌中文则跳过；只有外挂中文则原地封装；两者都没有才翻译。勾选“覆盖已有结果”时不生效。"><input id="reuseExistingCheck" type="checkbox" checked><span>已有中文字幕优先</span></label>
               <label class="check"><input id="muxCheck" type="checkbox"><span>封装进新 MKV</span></label>
               <label class="check"><input id="forceCheck" type="checkbox"><span>覆盖已有结果</span></label>
+              <label class="check refresh-asr-option" title="默认复用已缓存的 Whisper 识别结果；勾选后忽略缓存并重新听写"><input id="refreshAsrCheck" type="checkbox"><span>重新识别语音</span></label>
+            </div>
+            <p class="hint output-note refresh-asr-option">“覆盖已有结果”默认复用已缓存的语音识别，只重新翻译并封装；需要重新听写时再勾选“重新识别语音”。</p>
             </div>
             <div class="actions">
               <button class="btn primary" id="startBtn">开始翻译</button>
@@ -154,27 +273,235 @@
             </div>
           </div>
 
-          <div class="card job hidden" id="jobCard">
+          <div class="card mux-card secondary-card" id="muxCard">
+            <div class="card-head">
+              <div><h3>已有字幕？只封装</h3><p class="card-description">不翻译，也不重新编码</p></div>
+              <span class="badge">不重新编码</span>
+            </div>
+            <p class="hint mux-intro">把同目录的外挂字幕封装成新的 MKV，原视频与音轨保持不变。</p>
+            <div class="mux-form">
+              <label class="field">
+                <span>外挂字幕文件</span>
+                <select id="muxSubtitleSelect" disabled><option value="">正在查找同目录字幕…</option></select>
+              </label>
+              <span class="hint mux-output" id="muxOutputHint">输出：-</span>
+            </div>
+            <div class="check-row">
+              <label class="check"><input id="muxForceCheck" type="checkbox"><span>覆盖已有封装文件</span></label>
+            </div>
+            <div class="actions">
+              <button class="btn primary" id="muxStartBtn" type="button" disabled>只封装字幕（不翻译）</button>
+              <span class="hint" id="muxHint"></span>
+            </div>
+            <div class="mux-result hidden" id="muxResult">
+              <span class="mux-result-check">✓</span>
+              <div class="mux-result-main">
+                <div class="mux-result-name" id="muxResultName"></div>
+                <div class="mux-result-sub" id="muxResultSub"></div>
+              </div>
+              <button class="btn small ghost" id="muxRevealBtn" type="button">打开目录</button>
+            </div>
+          </div>
+
+        </section>
+
+        <section class="detail hidden" id="batchView">
+          <div class="detail-head">
+            <div class="title-wrap">
+              <div class="eyebrow">批量翻译</div>
+              <h2 id="batchTitle">批量翻译</h2>
+              <div class="path" id="batchSubtitle">-</div>
+            </div>
+            <div class="head-actions">
+              <button class="btn ghost" id="batchBackBtn" type="button">返回选集</button>
+            </div>
+          </div>
+
+          <div class="meta-row">
+            <span class="badge" id="batchTotalBadge">0 集</span>
+            <span class="badge" id="batchFolderBadge">-</span>
+            <span class="badge">按集数顺序 · 逐集执行</span>
+          </div>
+
+          <div class="card" id="batchSetupCard">
+            <div class="card-head">
+              <div><h3>批量翻译设置</h3><p class="card-description">所有选中的影片共用这组设置</p></div>
+              <span class="badge">每集自动选轨</span>
+            </div>
+            <p class="hint batch-intro">按 E01 → E02 → E10 的顺序逐集执行。已有中文字幕的集会自动跳过，重做时勾选“覆盖已有结果”。</p>
+            <div class="form-grid">
+              <label class="field">
+                <span>识别模式</span>
+                <select id="batchModeSelect">
+                  <option value="auto">自动（有字幕优先）</option>
+                  <option value="subs">只翻译内嵌字幕</option>
+                  <option value="asr">Whisper 语音识别</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Whisper 模型</span>
+                <select id="batchModelSelect">
+                  <option value="large-v3">large-v3（质量最好）</option>
+                  <option value="medium">medium</option>
+                  <option value="small">small（较快）</option>
+                  <option value="tiny">tiny（最快，测试用）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>翻译引擎</span>
+                <select id="batchProviderSelect">
+                  <option value="google">谷歌翻译（免费 Web）</option>
+                  <option value="google-cloud">谷歌翻译（官方 Cloud API）</option>
+                  <option value="baidu">百度翻译（通用文本翻译 API）</option>
+                  <option value="local">本地模型（OpenAI 兼容）</option>
+                  <option value="local-auto">本地模型 · 自动按语言（英→Qwen / 日→Hy-MT3）</option>
+                  <option value="deepseek">DeepSeek V4.1 Flash（本机 DSH 网关）</option>
+                </select>
+              </label>
+              <label class="field batch-google-cloud-field hidden">
+                <span>Google Cloud API Key</span>
+                <input id="batchGoogleApiKeyInput" type="password" placeholder="Cloud Translation API Key" spellcheck="false" autocomplete="off">
+              </label>
+              <label class="field batch-baidu-field hidden">
+                <span>百度翻译 AppID</span>
+                <input id="batchBaiduAppIdInput" placeholder="百度翻译开放平台 AppID" spellcheck="false" autocomplete="off">
+              </label>
+              <label class="field batch-baidu-field hidden">
+                <span>百度翻译密钥</span>
+                <input id="batchBaiduSecretKeyInput" type="password" placeholder="开放平台密钥" spellcheck="false" autocomplete="off">
+              </label>
+              <label class="field batch-baidu-field hidden">
+                <span>百度每月字符上限</span>
+                <input id="batchBaiduMonthlyLimitInput" type="number" min="1" max="1000000" step="1000" value="1000000" title="按源语言字符数统计（含标点/空格/换行）。请求发出前本地预占，达到上限停止，不超出。">
+              </label>
+              <label class="field batch-local-field hidden">
+                <span>本地模型名</span>
+                <input id="batchLocalModelInput" placeholder="LM Studio 显示的模型 ID" spellcheck="false">
+              </label>
+              <label class="field batch-local-field hidden">
+                <span>本地服务地址</span>
+                <input id="batchLocalUrlInput" placeholder="http://127.0.0.1:1234/v1" spellcheck="false">
+              </label>
+              <label class="field batch-local-field hidden">
+                <span>本地批量（条/次）</span>
+                <input id="batchLocalBatchInput" type="number" min="1" max="30" value="10">
+              </label>
+              <label class="field">
+                <span>目标语言</span>
+                <select id="batchTargetSelect">
+                  <option value="zh-CN">简体中文</option>
+                  <option value="zh-TW">繁体中文</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>翻译并发</span>
+                <input id="batchWorkersInput" type="number" min="1" max="8" value="4">
+              </label>
+              <label class="field wide batch-google-field">
+                <span>代理（可选，谷歌无法直连时填写）</span>
+                <input id="batchProxyInput" placeholder="http://127.0.0.1:7890" spellcheck="false">
+              </label>
+            </div>
+            <div class="output-options">
+              <span class="output-label">输出选项</span>
+              <div class="check-row">
+                <label class="check"><input id="batchBilingualCheck" type="checkbox" checked><span>输出中英双语</span></label>
+                <label class="check" title="有内嵌中文则跳过；只有外挂中文则原地封装；两者都没有才翻译。勾选“覆盖已有结果”时不生效。"><input id="batchReuseExistingCheck" type="checkbox" checked><span>已有中文字幕优先</span></label>
+                <label class="check"><input id="batchMuxCheck" type="checkbox"><span>封装进新 MKV</span></label>
+                <label class="check"><input id="batchForceCheck" type="checkbox"><span>覆盖已有结果</span></label>
+                <label class="check refresh-asr-option" title="默认复用已缓存的 Whisper 识别结果；勾选后忽略缓存并重新听写"><input id="batchRefreshAsrCheck" type="checkbox"><span>重新识别语音</span></label>
+              </div>
+              <p class="hint output-note refresh-asr-option">覆盖时默认复用 Whisper 缓存，只重新翻译并封装；需要重新听写再勾选“重新识别语音”。</p>
+            </div>
+            <div class="actions">
+              <button class="btn primary" id="batchStartBtn" type="button">开始批量翻译</button>
+              <span class="hint" id="batchStartHint"></span>
+            </div>
+          </div>
+
+          <div class="card job hidden" id="batchProgressCard">
             <div class="job-top">
               <div class="job-state">
-                <span class="job-status" id="jobStatus">排队中</span>
-                <span class="job-stage" id="jobStage">准备中</span>
+                <span class="job-status" id="batchStatus">排队中</span>
+                <span class="job-stage" id="batchStage">等待开始</span>
               </div>
               <div class="job-stats">
-                <span id="jobPercent">0%</span>
-                <span id="jobElapsed"></span>
+                <span id="batchPercent">0%</span>
+                <span id="batchElapsed"></span>
               </div>
             </div>
-            <div class="progress" id="progressWrap"><div id="progressBar"></div></div>
-            <div class="log-head">
-              <span>运行日志</span>
-              <span class="hint">实时输出</span>
+            <div class="progress" id="batchProgressWrap"><div id="batchProgressBar"></div></div>
+            <div class="batch-stats" id="batchStats"></div>
+            <div class="batch-list" id="batchList"></div>
+            <div class="actions">
+              <button class="btn danger hidden" id="batchCancelBtn" type="button">取消整批</button>
+              <button class="btn ghost hidden" id="batchRetryBtn" type="button">重试失败集</button>
+              <span class="hint" id="batchActionHint"></span>
             </div>
-            <pre class="log" id="logBox"></pre>
-            <div class="outputs" id="outputs"></div>
           </div>
         </section>
       </main>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="taskModal" role="dialog" aria-modal="true" aria-labelledby="taskModalTitle">
+    <div class="task-modal">
+      <div class="task-modal-head">
+        <div>
+          <div class="eyebrow">TASK CENTER</div>
+          <h3 id="taskModalTitle">任务中心</h3>
+          <p class="hint">单集和批量任务都在这里；刷新页面后会自动恢复运行状态。</p>
+        </div>
+        <button class="btn ghost small" id="taskModalClose" type="button">关闭</button>
+      </div>
+      <div class="task-summary" id="taskSummary">正在读取任务…</div>
+      <div class="task-filters" role="group" aria-label="筛选任务">
+        <button type="button" class="task-filter active" data-task-filter="active">进行中</button>
+        <button type="button" class="task-filter" data-task-filter="all">全部</button>
+        <button type="button" class="task-filter" data-task-filter="single">单集</button>
+        <button type="button" class="task-filter" data-task-filter="batch">批量</button>
+      </div>
+      <div class="task-list" id="taskList"></div>
+      <div class="task-modal-foot">
+        <span class="hint">队列仍按原顺序串行执行；点击“查看”可打开任务进度与日志。</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="dirModal" role="dialog" aria-modal="true" aria-labelledby="dirModalTitle">
+    <div class="dir-modal">
+      <div class="dir-modal-head">
+        <div>
+          <div class="eyebrow">媒体目录</div>
+          <h3 id="dirModalTitle">按目录树选择媒体目录</h3>
+          <p class="hint">点箭头展开下一层，点目录名选中；点“选择此目录并扫描”后只扫描选中的目录。</p>
+        </div>
+        <button class="btn ghost small" id="dirModalClose" type="button">关闭</button>
+      </div>
+
+      <div class="dir-quick">
+        <span class="hint">常用位置</span>
+        <div class="dir-quick-list" id="dirQuickList"></div>
+      </div>
+
+      <div class="dir-location">
+        <button class="btn small ghost" id="dirUpBtn" type="button" title="返回上一级目录">↑ 上一级</button>
+        <button class="btn small ghost" id="dirHomeBtn" type="button" title="回到打开目录树时的媒体目录">当前目录</button>
+        <span class="dir-location-path" id="dirLocationPath">-</span>
+      </div>
+
+      <div class="dir-tree" id="dirTree" role="tree" aria-label="媒体目录树"></div>
+
+      <div class="dir-modal-foot">
+        <div class="dir-selected">
+          <span class="hint">已选目录</span>
+          <span class="dir-selected-path" id="dirSelectedPath">还没有选择</span>
+        </div>
+        <div class="dir-foot-actions">
+          <button class="btn ghost" id="dirCancelBtn" type="button">取消</button>
+          <button class="btn primary" id="dirChooseBtn" type="button" disabled>选择此目录并扫描</button>
+        </div>
+      </div>
     </div>
   </div>
 
