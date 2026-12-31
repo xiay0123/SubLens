@@ -12,7 +12,7 @@ from typing import Optional, Sequence
 
 from tqdm import tqdm
 
-from . import asr, config, media, srt, translate
+from . import asr, asr_cache, config, glossary, media, model_router, sidecar, srt, translate
 
 
 @dataclass
@@ -29,6 +29,9 @@ class RunOptions:
     workers: int = 4
     provider: str = "google"
     api_key: Optional[str] = None
+    baidu_app_id: Optional[str] = None
+    baidu_secret_key: Optional[str] = None
+    baidu_monthly_limit: int = 1_000_000
     proxy: Optional[str] = None
     local_url: Optional[str] = None
     local_model: Optional[str] = None
@@ -37,8 +40,10 @@ class RunOptions:
     local_api_key: Optional[str] = None
     bilingual: bool = False
     mux: bool = False
+    reuse_existing_subs: bool = False
     out_dir: Optional[Path] = None
     force: bool = False
+    refresh_asr: bool = False
     keep_work: bool = False
     save_source: bool = False
 
@@ -150,12 +155,16 @@ def translate_cues(
     provider: str = "google",
     workers: int = 4,
     api_key: Optional[str] = None,
+    baidu_app_id: Optional[str] = None,
+    baidu_secret_key: Optional[str] = None,
+    baidu_monthly_limit: int = 1_000_000,
     proxy: Optional[str] = None,
     local_url: Optional[str] = None,
     local_model: Optional[str] = None,
     local_batch: int = 10,
     local_timeout: float = 300.0,
     local_api_key: Optional[str] = None,
+    context: Optional[str] = None,
     cache_path: Optional[Path] = None,
     desc: str = "翻译",
 ) -> tuple[list[srt.Cue], TranslateStats]:
@@ -171,12 +180,36 @@ def translate_cues(
     if not units:
         return list(cues), stats
 
+    if (provider or "").lower() == "local-auto":
+        try:
+            detected_lang, route = model_router.prepare_route(
+                source_lang, [text for _, _, text in units]
+            )
+        except model_router.AutoModelError as exc:
+            raise translate.TranslationError(str(exc)) from exc
+        source_lang = detected_lang
+        provider = "local"
+        local_url = model_router.local_base_url()
+        local_model = route.profile.alias
+        action = "已切换" if route.changed else "已就绪"
+        print(
+            f"自动模型路由：源语言 {model_router.language_label(detected_lang)}"
+            f" → {route.profile.label}（{action}）",
+            flush=True,
+        )
+
     is_local = (provider or "").lower() in (
         "local", "llm", "ollama", "lmstudio", "lm-studio", "openai", "vllm",
     )
+    is_baidu = (provider or "").lower() in (
+        "baidu", "baidu-translate", "baidu_translate",
+    )
+    is_deepseek = (provider or "").lower() in (
+        "deepseek", "deepseek-gateway", "dsh-deepseek",
+    )
     print(
-        f"正在翻译 {len(units)} 段字幕（并发 {1 if is_local else workers}"
-        f"{'，本地模型单并发' if is_local else ''}）...",
+        f"正在翻译 {len(units)} 段字幕（并发 {1 if is_local or is_baidu or is_deepseek else workers}"
+        f"{'，本地模型单并发' if is_local else '，百度接口单并发限速' if is_baidu else '，DeepSeek 网关单并发' if is_deepseek else ''}）...",
         flush=True,
     )
     translator = translate.create_translator(
@@ -186,12 +219,16 @@ def translate_cues(
         cache_path=cache_path or (config.CACHE_DIR / "translations.sqlite3"),
         workers=workers,
         api_key=api_key,
+        baidu_app_id=baidu_app_id,
+        baidu_secret_key=baidu_secret_key,
+        baidu_monthly_limit=baidu_monthly_limit,
         proxy=proxy,
         local_url=local_url,
         local_model=local_model,
         local_batch=local_batch,
         local_timeout=local_timeout,
         local_api_key=local_api_key,
+        context=context,
     )
     bar = tqdm(total=len(units), desc=desc, unit="条", dynamic_ncols=True)
     try:
@@ -235,6 +272,30 @@ def run(opts: RunOptions) -> int:
     info = media.probe(video)
     _print_media(info)
 
+    # 先用现成字幕：内嵌中文→跳过；只有外挂中文→原地封装；都没有才进入翻译。
+    if opts.reuse_existing_subs and not opts.force:
+        embedded = sidecar.find_embedded_chinese_subtitle(info)
+        if embedded is not None:
+            print(f"已有内嵌中文字幕：{embedded.describe()}")
+            print("输出已存在：已有内嵌中文字幕，跳过翻译", flush=True)
+            return 0
+        external = sidecar.best_external_chinese_subtitle(video, opts.target_lang)
+        if external is not None:
+            print(
+                f"未找到内嵌中文字幕，发现外挂中文字幕："
+                f"{external.path.name}（{external.title}）",
+                flush=True,
+            )
+            print(f"正在原地封装外挂中文字幕：{external.path.name} ...", flush=True)
+            sidecar.embed_external_subtitle_in_place(video, external, info=info)
+            print(
+                f"已原地封装外挂中文字幕：{external.path.name} → {external.title}（已设为默认）",
+                flush=True,
+            )
+            print(f"封装完成：{video}", flush=True)
+            return 0
+        print("未找到内嵌或外挂中文字幕，将进入翻译。", flush=True)
+
     explicit_lang = (
         media.norm_lang(opts.source_lang)
         if opts.source_lang and opts.source_lang.lower() != "auto"
@@ -247,6 +308,7 @@ def run(opts: RunOptions) -> int:
         else None
     )
     source_lang = explicit_lang or _infer_source_lang(info, sub, audio)
+    glossary_info = glossary.get_video_glossary(video)
 
     mode = opts.mode.lower()
     if mode == "auto":
@@ -301,12 +363,41 @@ def run(opts: RunOptions) -> int:
         print(f"已读取 {len(cues)} 条字幕")
     else:
         assert audio is not None
-        if not opts.force and source_srt.exists() and source_srt.stat().st_size > 0:
+        initial_prompt = (
+            glossary_info["whisper_prompt"]
+            if str(source_lang or "").lower().startswith(("ja", "jp"))
+            else None
+        )
+        cache_key = asr_cache.make_key(
+            video,
+            model=opts.model,
+            language=source_lang,
+            initial_prompt=initial_prompt,
+            audio_index=audio.index,
+            device=opts.device,
+            compute_type=opts.compute_type,
+            algorithm_version=asr.ASR_ALGORITHM_VERSION,
+        )
+        cache_file = asr_cache.cache_path(cache_key)
+        cached_segments = (
+            None if opts.refresh_asr else asr_cache.load(cache_file, cache_key)
+        )
+        if (
+            not opts.force
+            and not opts.refresh_asr
+            and source_srt.exists()
+            and source_srt.stat().st_size > 0
+        ):
             cues = srt.parse_srt_file(source_srt)
             print(f"复用上次语音识别结果：{len(cues)} 条")
+        elif cached_segments is not None:
+            cues = srt.merge_asr_segments(cached_segments, max_gap=0.25)
+            cues = srt.merge_short_fragments(cues)
+            srt.write_srt_file(source_srt, cues)
+            print(f"复用语音识别缓存：{len(cues)} 条（跳过音轨提取和 Whisper）")
         else:
             wav = work / "audio.wav"
-            if opts.force or not wav.exists() or wav.stat().st_size <= 44:
+            if opts.force or opts.refresh_asr or not wav.exists() or wav.stat().st_size <= 44:
                 print(f"正在提取音轨 #{audio.index}（16kHz 单声道）...")
                 media.extract_audio(video, audio.index, wav, info.duration)
             print(f"正在加载 Whisper 模型 {opts.model}（首次使用会自动下载）...")
@@ -333,12 +424,28 @@ def run(opts: RunOptions) -> int:
                     device=opts.device,
                     compute_type=opts.compute_type,
                     language=source_lang,
+                    initial_prompt=initial_prompt,
                     progress=on_progress,
                 )
             finally:
                 bar.close()
-            cues = srt.merge_asr_segments(segments)
+            cues = srt.merge_asr_segments(segments, max_gap=0.25)
+            cues = srt.merge_short_fragments(cues)
             srt.write_srt_file(source_srt, cues)
+            try:
+                asr_cache.save(
+                    cache_file,
+                    cache_key,
+                    segments,
+                    {
+                        "video": str(video),
+                        "model": opts.model,
+                        "language": source_lang,
+                        "created_at": time.time(),
+                    },
+                )
+            except OSError as exc:
+                print(f"  ! 无法保存语音识别缓存：{exc}", file=sys.stderr)
             if not opts.keep_work:
                 wav.unlink(missing_ok=True)
             print(f"识别完成：{len(cues)} 条字幕")
@@ -360,12 +467,16 @@ def run(opts: RunOptions) -> int:
         provider=opts.provider,
         workers=opts.workers,
         api_key=opts.api_key,
+        baidu_app_id=opts.baidu_app_id,
+        baidu_secret_key=opts.baidu_secret_key,
+        baidu_monthly_limit=opts.baidu_monthly_limit,
         proxy=opts.proxy,
         local_url=opts.local_url,
         local_model=opts.local_model,
         local_batch=opts.local_batch,
         local_timeout=opts.local_timeout,
         local_api_key=opts.local_api_key,
+        context=glossary_info["context"],
         cache_path=config.CACHE_DIR / "translations.sqlite3",
     )
 
@@ -420,6 +531,9 @@ def translate_srt_file(
     provider: str = "google",
     workers: int = 4,
     api_key: Optional[str] = None,
+    baidu_app_id: Optional[str] = None,
+    baidu_secret_key: Optional[str] = None,
+    baidu_monthly_limit: int = 1_000_000,
     proxy: Optional[str] = None,
     local_url: Optional[str] = None,
     local_model: Optional[str] = None,
@@ -446,6 +560,9 @@ def translate_srt_file(
         provider=provider,
         workers=workers,
         api_key=api_key,
+        baidu_app_id=baidu_app_id,
+        baidu_secret_key=baidu_secret_key,
+        baidu_monthly_limit=baidu_monthly_limit,
         proxy=proxy,
         local_url=local_url,
         local_model=local_model,

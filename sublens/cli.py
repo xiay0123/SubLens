@@ -24,19 +24,40 @@ def _setup_console() -> None:
 
 
 def _add_translate_args(parser: argparse.ArgumentParser) -> None:
+    default_baidu_app_id, _ = config.load_baidu_credentials()
     parser.add_argument("--source-lang", "-sl", default="auto", help="源语言，默认 auto")
     parser.add_argument("--target-lang", "-tl", default="zh-CN", help="目标语言，默认 zh-CN")
     parser.add_argument(
         "--provider",
-        choices=["google", "google-cloud", "local"],
+        choices=["google", "google-cloud", "baidu", "local", "local-auto", "deepseek"],
         default="google",
-        help="翻译后端：google=免费 Web 接口，google-cloud=官方 API（需 Key），local=本地 OpenAI 兼容模型",
+        help="翻译后端：google=免费 Web，google-cloud=官方 API（需 Key），"
+        "baidu=百度通用文本翻译（需 AppID/密钥），local=本地 OpenAI 兼容模型，"
+        "local-auto=按语言自动选用本地模型（英→Qwen3.8，其他→Hy-MT3），"
+        "deepseek=DSH 本机 Magpie 网关上的 DeepSeek V4.1 Flash（不占显存）",
     )
     parser.add_argument(
         "--google-api-key",
         default=os.environ.get("GOOGLE_API_KEY")
         or os.environ.get("GOOGLE_TRANSLATE_API_KEY"),
         help="谷歌官方 API Key（也可用环境变量 GOOGLE_API_KEY）",
+    )
+    parser.add_argument(
+        "--baidu-app-id",
+        default=os.environ.get("BAIDU_TRANSLATE_APP_ID") or default_baidu_app_id or None,
+        help="百度翻译开放平台 AppID（也可用环境变量 BAIDU_TRANSLATE_APP_ID；本机已内置默认）",
+    )
+    parser.add_argument(
+        "--baidu-secret-key",
+        default=None,
+        help="百度翻译开放平台密钥（也可用环境变量 BAIDU_TRANSLATE_SECRET_KEY；"
+        "本机已内置默认，不传时自动读取，也不在帮助里显示）",
+    )
+    parser.add_argument(
+        "--baidu-monthly-limit",
+        type=int,
+        default=int(os.environ.get("SUBLENS_BAIDU_MONTHLY_LIMIT", "1000000")),
+        help="百度翻译每月字符上限，默认 1000000；请求前本地预占，超出直接停止",
     )
     parser.add_argument("--workers", type=int, default=4, help="翻译并发数，默认 4")
     parser.add_argument(
@@ -67,7 +88,27 @@ def _add_translate_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _resolve_baidu_credentials(args: argparse.Namespace) -> tuple[Optional[str], Optional[str]]:
+    """解析百度凭据：显式参数 > 环境变量 > 本机固定凭据文件。"""
+    default_app_id, default_secret = config.load_baidu_credentials()
+    app_id = (
+        getattr(args, "baidu_app_id", None)
+        or os.environ.get("BAIDU_TRANSLATE_APP_ID")
+        or default_app_id
+        or ""
+    ).strip()
+    secret = (
+        getattr(args, "baidu_secret_key", None)
+        or os.environ.get("BAIDU_TRANSLATE_SECRET_KEY")
+        or ""
+    ).strip()
+    if not secret and (not app_id or app_id == default_app_id):
+        secret = default_secret
+    return app_id or None, secret or None
+
+
 def cmd_run(args: argparse.Namespace) -> int:
+    baidu_app_id, baidu_secret_key = _resolve_baidu_credentials(args)
     opts = pipeline.RunOptions(
         video=Path(args.video),
         mode=args.mode,
@@ -81,6 +122,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         workers=args.workers,
         provider=args.provider,
         api_key=args.google_api_key,
+        baidu_app_id=baidu_app_id,
+        baidu_secret_key=baidu_secret_key,
+        baidu_monthly_limit=args.baidu_monthly_limit,
         proxy=args.proxy,
         local_url=args.local_url,
         local_model=args.local_model,
@@ -89,8 +133,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         local_api_key=args.local_api_key,
         bilingual=args.bilingual,
         mux=args.mux,
+        reuse_existing_subs=getattr(args, "reuse_existing_subs", False),
         out_dir=Path(args.out) if args.out else None,
         force=args.force,
+        refresh_asr=args.refresh_asr,
         keep_work=args.keep_work,
         save_source=args.save_source,
     )
@@ -98,6 +144,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_translate(args: argparse.Namespace) -> int:
+    baidu_app_id, baidu_secret_key = _resolve_baidu_credentials(args)
     return pipeline.translate_srt_file(
         input_srt=Path(args.input),
         output_srt=Path(args.output) if args.output else None,
@@ -106,6 +153,9 @@ def cmd_translate(args: argparse.Namespace) -> int:
         provider=args.provider,
         workers=args.workers,
         api_key=args.google_api_key,
+        baidu_app_id=baidu_app_id,
+        baidu_secret_key=baidu_secret_key,
+        baidu_monthly_limit=args.baidu_monthly_limit,
         proxy=args.proxy,
         local_url=args.local_url,
         local_model=args.local_model,
@@ -256,8 +306,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument("--bilingual", action="store_true", help="同时输出中英双语 SRT")
     run.add_argument("--mux", action="store_true", help="把中文字幕封装进新的 MKV（复制音视频）")
+    run.add_argument(
+        "--reuse-existing-subs",
+        action="store_true",
+        help="优先使用已有中文字幕：有内嵌中文则跳过；否则原地封装外挂中文；都没有才翻译（--force 时不生效）",
+    )
     run.add_argument("--out", help="输出目录（默认与视频同目录）")
-    run.add_argument("--force", action="store_true", help="覆盖已有输出并重做中间步骤")
+    run.add_argument(
+        "--force", action="store_true",
+        help="覆盖已有输出并重新翻译；默认复用已缓存的语音识别结果",
+    )
+    run.add_argument(
+        "--refresh-asr", action="store_true",
+        help="忽略语音识别缓存，重新运行 Whisper（需与 --force 一起使用才能覆盖已有输出）",
+    )
     run.add_argument("--keep-work", action="store_true", help="保留提取的音频/字幕中间文件")
     run.add_argument("--save-source", action="store_true", help="把提取/识别的源字幕另存一份")
     _add_translate_args(run)
