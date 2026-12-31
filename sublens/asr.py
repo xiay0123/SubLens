@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import sys
 import wave
+from collections import Counter
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -14,6 +16,9 @@ import numpy as np
 from . import config
 
 ProgressFn = Callable[[float, float], None]
+
+# 修改片段时间重建、幻听过滤或词级时间戳逻辑时递增此版本，旧缓存会自动失效。
+ASR_ALGORITHM_VERSION = "novad-word-v3-2026-12-30"
 
 
 class ASRError(RuntimeError):
@@ -106,6 +111,132 @@ def _is_cuda_error(exc: BaseException) -> bool:
     )
 
 
+def _segments_from_words(
+    segments: list[object],
+    max_gap: float = 0.65,
+    max_duration: float = 10.0,
+    max_chars: int = 90,
+) -> list[tuple[float, float, str]]:
+    """用词级时间戳重建字幕段，避免 VAD 拼接后一段跨过多个静音区。"""
+    result: list[tuple[float, float, str]] = []
+    parts: list[str] = []
+    cur_start: Optional[float] = None
+    cur_end: Optional[float] = None
+
+    def flush() -> None:
+        nonlocal parts, cur_start, cur_end
+        text = re.sub(r"\s+", " ", "".join(parts)).strip()
+        if text and cur_start is not None and cur_end is not None:
+            end = min(cur_end, cur_start + max_duration)
+            result.append((cur_start, max(cur_start, end), text))
+        parts = []
+        cur_start = None
+        cur_end = None
+
+    for seg in segments:
+        words = list(getattr(seg, "words", None) or [])
+        if not words:
+            text = re.sub(r"\s+", " ", (getattr(seg, "text", "") or "")).strip()
+            if text:
+                result.append((float(seg.start), float(seg.end), text))
+            continue
+        for word in words:
+            text = (getattr(word, "word", "") or "").replace("\u200b", "")
+            if not text.strip():
+                continue
+            word_start = float(word.start)
+            word_end = float(word.end)
+            if cur_start is not None and (
+                word_start - cur_end > max_gap
+                or word_end - cur_start > max_duration
+                or len("".join(parts)) + len(text) > max_chars
+            ):
+                flush()
+            if cur_start is None:
+                cur_start = word_start
+            cur_end = word_end if cur_end is None else max(cur_end, word_end)
+            parts.append(text)
+            if (
+                re.search(r"[。！？!?…](?:[」』”’〉】）)\]]*)?$", text.strip())
+                and (cur_end - cur_start >= 0.6 or len("".join(parts)) >= 4)
+            ):
+                flush()
+    flush()
+    return result
+
+
+_HALLUCINATION_RE = re.compile(
+    r"^(?:ご視聴ありがとうございました|チャンネル登録.*|エンディング|"
+    r"Thank you for watching|Please subscribe|Subtitles by|Amara\.org)",
+    re.IGNORECASE,
+)
+
+
+def _speech_spans(audio: np.ndarray) -> list[tuple[float, float]]:
+    """单独的 Silero VAD 仅用于过滤无语音幻听，不参与时间轴映射。"""
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    chunks = get_speech_timestamps(
+        audio,
+        VadOptions(
+            threshold=0.5,
+            min_silence_duration_ms=500,
+            speech_pad_ms=0,
+            max_speech_duration_s=30,
+        ),
+    )
+    return [
+        (float(item["start"]) / 16000.0, float(item["end"]) / 16000.0)
+        for item in chunks
+    ]
+
+
+def _overlap_fraction(
+    start: float, end: float, spans: list[tuple[float, float]]
+) -> float:
+    if end <= start:
+        return 0.0
+    overlap = 0.0
+    for span_start, span_end in spans:
+        if span_end <= start:
+            continue
+        if span_start >= end:
+            break
+        overlap += max(0.0, min(end, span_end) - max(start, span_start))
+    return overlap / (end - start)
+
+
+def _filter_asr_segments(
+    segments: list[object], speech_spans: list[tuple[float, float]]
+) -> list[object]:
+    """丢弃音乐/静音区常见的 Whisper 幻听，保留有真实语音支撑的台词。"""
+    repeated: Counter[str] = Counter()
+    for seg in segments:
+        no_speech = float(getattr(seg, "no_speech_prob", 0) or 0)
+        text = (getattr(seg, "text", "") or "").strip()
+        if no_speech > 0.6 and text:
+            repeated[text] += 1
+    kept: list[object] = []
+    for seg in segments:
+        text = (getattr(seg, "text", "") or "").strip()
+        if not text:
+            continue
+        start, end = float(seg.start), float(seg.end)
+        no_speech = float(getattr(seg, "no_speech_prob", 0) or 0)
+        avg_logprob = float(getattr(seg, "avg_logprob", 0) or 0)
+        if avg_logprob < -1.5:
+            continue
+        if _HALLUCINATION_RE.search(text):
+            continue
+        if no_speech > 0.6:
+            if end > start and _overlap_fraction(start, end, speech_spans) < 0.3:
+                continue
+            if len(text) <= 60 and repeated[text] > 1:
+                continue
+        kept.append(seg)
+    return kept
+
+
 def _run(
     audio: np.ndarray,
     model_name: str,
@@ -114,6 +245,7 @@ def _run(
     language: Optional[str],
     progress: Optional[ProgressFn],
     total_duration: float,
+    initial_prompt: Optional[str] = None,
 ) -> list[tuple[float, float, str]]:
     try:
         from faster_whisper import WhisperModel  # type: ignore
@@ -138,22 +270,23 @@ def _run(
         language=language,
         beam_size=5,
         best_of=5,
-        vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 500},
-        condition_on_previous_text=True,
-        word_timestamps=False,
+        # 不用 transcribe 内置 VAD：它会把远隔的语音拼成连续音频，
+        # 导致 Whisper 的段跨过静音区、时间轴被拉长。
+        vad_filter=False,
+        condition_on_previous_text=False,
+        word_timestamps=True,
+        initial_prompt=initial_prompt,
     )
     duration = float(getattr(info, "duration", 0) or total_duration or 0)
-    result: list[tuple[float, float, str]] = []
+    collected: list[object] = []
     for seg in segments:
-        text = (seg.text or "").strip()
-        if text:
-            result.append((float(seg.start), float(seg.end), text))
+        collected.append(seg)
         if progress and duration:
             progress(min(float(seg.end), duration), duration)
     if progress and duration:
         progress(duration, duration)
-    return result
+    filtered = _filter_asr_segments(collected, _speech_spans(audio))
+    return _segments_from_words(filtered)
 
 
 def transcribe_wav(
@@ -163,6 +296,7 @@ def transcribe_wav(
     compute_type: str = "auto",
     language: Optional[str] = None,
     progress: Optional[ProgressFn] = None,
+    initial_prompt: Optional[str] = None,
 ) -> list[tuple[float, float, str]]:
     """识别 WAV，返回 (start, end, text) 列表；CUDA 失败自动回退 CPU。"""
     audio = load_wav_mono16k(wav_path)
@@ -180,7 +314,14 @@ def transcribe_wav(
 
     try:
         return _run(
-            audio, model_name, device, compute_type, language, progress, total_duration
+            audio,
+            model_name,
+            device,
+            compute_type,
+            language,
+            progress,
+            total_duration,
+            initial_prompt,
         )
     except Exception as exc:  # noqa: BLE001
         if device == "cuda" and _is_cuda_error(exc):
@@ -189,7 +330,14 @@ def transcribe_wav(
                 file=sys.stderr,
             )
             return _run(
-                audio, model_name, "cpu", "int8", language, progress, total_duration
+                audio,
+                model_name,
+                "cpu",
+                "int8",
+                language,
+                progress,
+                total_duration,
+                initial_prompt,
             )
         raise ASRError(f"语音识别失败: {exc}") from exc
 

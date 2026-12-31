@@ -303,3 +303,49 @@ def merge_asr_segments(
     for i, cue in enumerate(cues, 1):
         cue.index = i
     return cues
+
+
+def merge_short_fragments(
+    cues: Sequence[Cue],
+    max_short_chars: int = 4,
+    max_gap: float = 0.05,
+    max_duration: float = 13.0,
+    max_chars: int = 90,
+) -> list[Cue]:
+    """把零间隔的短尾片段（如「凍」+「えた」）并回前一条字幕。
+
+    Whisper 的词级时间戳偶尔会把一个词或短语的尾巴切成独立片段。
+    只在两条字幕首尾相接、前一条未以句末标点结束、后一条很短且合并后
+    时长不超过 13 秒时合并，避免把正常的短对话误并。
+    """
+    result: list[Cue] = []
+    for cue in cues:
+        raw = re.sub(r"\s+", "", cue.text)
+        if result:
+            prev = result[-1]
+            prev_text = prev.text.strip()
+            combined_len = len(re.sub(r"\s+", "", prev_text)) + len(raw)
+            if (
+                cue.start - prev.end <= max_gap
+                and len(raw) <= max_short_chars
+                and not re.search(r"[。！？!?…]\s*$", prev_text)
+                and cue.end - prev.start <= max_duration
+                and combined_len <= max_chars
+            ):
+                left = prev_text.rstrip()
+                right = cue.text.lstrip()
+                if (
+                    left
+                    and right
+                    and re.search(r"[A-Za-z0-9]$", left)
+                    and re.match(r"[A-Za-z0-9]", right)
+                ):
+                    joined = left + " " + right
+                else:
+                    joined = left + right
+                result[-1] = Cue(
+                    prev.start, max(prev.end, cue.end), [joined], index=len(result)
+                )
+                continue
+        result.append(Cue(cue.start, cue.end, list(cue.lines), index=len(result) + 1))
+    return result
