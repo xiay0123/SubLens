@@ -1,4 +1,7 @@
-# 用本地 Qwen4-35B-A3B 做字幕翻译
+# 用本地模型做字幕翻译
+
+> 2026-12-29 更新（RTX 4090 24GB）：优先试用 **Hy-MT3-30B-A3B** 的 `Hy-MT3-30B-A3B-Q4_K_M.gguf`（18.16 GiB，翻译专用、支持日语、非思考，约 3B 激活），或 **Qwen3.8-27B** 的 `Q4_K_M`（15.43 GiB，更通用，需关闭 thinking）。
+> 下文第 1 节是早先按 Qwen4-35B-A3B 估算的配置；实测 Unsloth 的 Qwen4-35B-A3B GGUF 的 `UD-Q4_K_M` 两片合计约 32.8 GiB，24GB 显存装不下整份 Q4_K_M，不要按旧估算直接加载。
 
 SubLens 已支持 **OpenAI 兼容** 的本地模型：LM Studio、llama.cpp server、Ollama、vLLM 都可以。
 模型具体仓库名/量化文件名以你下载页面的为准；程序只认服务端 `/v1/models` 返回的模型 id。
